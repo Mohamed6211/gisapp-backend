@@ -6,6 +6,8 @@ const userSchema = new mongoose.Schema({
   isVerified: { type: Boolean, default: false },
   project: {
     layersJSON: String,
+    manifestId: String,
+    fileIds: [String],
     rasterPaths: [String],
     lastEdited: Date
   }
