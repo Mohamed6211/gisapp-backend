@@ -9,6 +9,8 @@ const User = require("./models/User");
 const PendingSignup = require("./models/PendingSignup");
 
 const PORT = process.env.PORT || 3000;
+const MAX_FILE_MB = +process.env.MAX_FILE_MB || 50;          // one stored file (a raster, an image, a video, the project itself)
+const USER_QUOTA_MB = +process.env.USER_QUOTA_MB || 120;     // all the files of one user (Atlas free plan: 512 MB for everybody)
 const JWT_SECRET = process.env.JWT_SECRET;
 const MONGO_URI = process.env.MONGO_URI;
 
@@ -22,8 +24,12 @@ app.use(cors());
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
+let bucket = null;                                           // GridFS: the files of the projects live in the same MongoDB database
 mongoose.connect(MONGO_URI)
-  .then(() => console.log("MongoDB connected"))
+  .then(() => {
+    bucket = new mongoose.mongo.GridFSBucket(mongoose.connection.db, { bucketName: "projectFiles" });
+    console.log("MongoDB connected");
+  })
   .catch(err => console.error("MongoDB error:", err));
 
 // ------------------ E-MAIL (HTTPS only: Render's free plan blocks the SMTP ports) ------------------
@@ -179,25 +185,116 @@ function authMiddleware(req, res, next) {
   }
 }
 
+// ------------------ PROJECT FILES (GridFS) ------------------
+// A project = one "manifest" file (the description of all the layers) + one file per raster / image / video.
+// Files are stored once per user: the same content (same SHA-256) is never uploaded twice.
+const ObjectId = mongoose.Types.ObjectId;
+const sha256 = buf => crypto.createHash("sha256").update(buf).digest("hex");
+const isId = v => typeof v === "string" && /^[a-f0-9]{24}$/i.test(v);
+
+async function userUsage(userId) {
+  const files = await bucket.find({ "metadata.userId": userId }).toArray();
+  return { files, used: files.reduce((a, f) => a + f.length, 0) };
+}
+
+// which of these contents are already stored? -> { found: { sha256: fileId } }
+app.post("/files/check", authMiddleware, async (req, res) => {
+  try {
+    if (!bucket) return res.status(503).json({ error: "Database not ready" });
+    const hashes = Array.isArray(req.body.hashes) ? req.body.hashes.filter(h => /^[a-f0-9]{64}$/.test(h)) : [];
+    const files = await bucket.find({ "metadata.userId": req.user.userId, "metadata.sha256": { $in: hashes } }).toArray();
+    const found = {}; files.forEach(f => { found[f.metadata.sha256] = String(f._id); });
+    res.json({ found });
+  } catch (err) {
+    console.error("Check error:", err);
+    res.status(500).json({ error: "Check failed" });
+  }
+});
+
+// store a file (raw body)
+app.post("/files", authMiddleware, express.raw({ type: "*/*", limit: MAX_FILE_MB + "mb" }), async (req, res) => {
+  try {
+    if (!bucket) return res.status(503).json({ error: "Database not ready" });
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || !buf.length) return res.status(400).json({ error: "Empty file" });
+    const userId = req.user.userId, hash = sha256(buf);
+
+    const { files, used } = await userUsage(userId);
+    const same = files.find(f => f.metadata && f.metadata.sha256 === hash);
+    if (same) return res.json({ id: String(same._id), size: same.length, reused: true });
+    if (used + buf.length > USER_QUOTA_MB * 1024 * 1024)
+      return res.status(413).json({ error: "Storage quota exceeded (" + USER_QUOTA_MB + " MB per user): remove big layers or rasters from the project" });
+
+    const name = decodeURIComponent(String(req.headers["x-filename"] || "file")).slice(0, 200);
+    const kind = String(req.headers["x-kind"] || "file").slice(0, 30);
+    const up = bucket.openUploadStream(name, { metadata: { userId, sha256: hash, kind } });
+    up.on("error", err => { console.error("Upload error:", err); if (!res.headersSent) res.status(500).json({ error: "Upload failed" }); });
+    up.on("finish", () => res.json({ id: String(up.id), size: buf.length }));
+    up.end(buf);
+  } catch (err) {
+    console.error("File error:", err);
+    res.status(500).json({ error: "Upload failed" });
+  }
+});
+
+// read a file (owner only)
+app.get("/files/:id", authMiddleware, async (req, res) => {
+  try {
+    if (!bucket) return res.status(503).json({ error: "Database not ready" });
+    if (!isId(req.params.id)) return res.status(400).json({ error: "Bad id" });
+    const id = new ObjectId(req.params.id);
+    const f = (await bucket.find({ _id: id }).limit(1).toArray())[0];
+    if (!f || !f.metadata || f.metadata.userId !== req.user.userId) return res.status(404).json({ error: "File not found" });
+    res.set("Content-Type", "application/octet-stream");
+    res.set("Content-Length", String(f.length));
+    bucket.openDownloadStream(id).on("error", () => res.end()).pipe(res);
+  } catch (err) {
+    console.error("Download error:", err);
+    res.status(500).json({ error: "Download failed" });
+  }
+});
+
 // ------------------ PROJECT ROUTES ------------------
+// body: { manifestId, fileIds: [every file of the project, manifest included] }
+// (the old format { layersJSON } is still accepted)
 app.post("/saveProject", authMiddleware, async (req, res) => {
   try {
-    const { layersJSON } = req.body;
-    if (typeof layersJSON !== "string") return res.status(400).json({ error: "layersJSON missing" });
-    await User.findByIdAndUpdate(req.user.userId, { $set: { "project.layersJSON": layersJSON, "project.lastEdited": new Date() } });
+    const userId = req.user.userId, { manifestId, fileIds, layersJSON } = req.body;
+
+    if (manifestId) {
+      if (!bucket) return res.status(503).json({ error: "Database not ready" });
+      const ids = (Array.isArray(fileIds) ? fileIds : []).concat([manifestId]).filter(isId);
+      const uniq = Array.from(new Set(ids));
+      const { files } = await userUsage(userId);
+      const mine = new Set(files.map(f => String(f._id)));
+      if (!isId(manifestId) || !mine.has(manifestId) || uniq.some(i => !mine.has(i)))
+        return res.status(400).json({ error: "Unknown file in the project" });
+
+      await User.findByIdAndUpdate(userId, {
+        $set: { "project.manifestId": manifestId, "project.fileIds": uniq, "project.lastEdited": new Date() },
+        $unset: { "project.layersJSON": "" }
+      });
+      // the files of the previous versions of the project are removed
+      for (const f of files) if (!uniq.includes(String(f._id))) { try { await bucket.delete(f._id); } catch (e) { /* already gone */ } }
+      return res.json({ message: "Project saved", files: uniq.length });
+    }
+
+    if (typeof layersJSON !== "string") return res.status(400).json({ error: "Nothing to save" });
+    await User.findByIdAndUpdate(userId, { $set: { "project.layersJSON": layersJSON, "project.lastEdited": new Date() } });
     res.json({ message: "Project saved" });
   } catch (err) {
     console.error("Save error:", err);
-    // a MongoDB document is limited to 16 MB
-    res.status(500).json({ error: "Error saving project (is it larger than 16 MB?)" });
+    res.status(500).json({ error: "Error saving project" });
   }
 });
 
 app.get("/loadProject", authMiddleware, async (req, res) => {
   try {
     const user = await User.findById(req.user.userId);
-    if (!user || !user.project || !user.project.layersJSON) return res.status(404).json({ error: "No saved project" });
-    res.json(user.project);
+    const p = user && user.project;
+    if (!p || (!p.manifestId && !p.layersJSON)) return res.status(404).json({ error: "No saved project" });
+    if (p.manifestId) return res.json({ manifestId: p.manifestId, lastEdited: p.lastEdited });
+    res.json({ layersJSON: p.layersJSON, lastEdited: p.lastEdited });          // project saved with the old version
   } catch (err) {
     console.error("Load error:", err);
     res.status(500).json({ error: "Error loading project" });
