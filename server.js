@@ -185,6 +185,9 @@ function authMiddleware(req, res, next) {
   }
 }
 
+// ------------------ PREMIUM PLANS / PAYMENTS (PayPal, Skrill, bank transfer) ------------------
+require("./payments")(app, { User, authMiddleware, sendMail, express });
+
 // ------------------ PROJECT FILES (GridFS) ------------------
 // A project = one "manifest" file (the description of all the layers) + one file per raster / image / video.
 // Files are stored once per user: the same content (same SHA-256) is never uploaded twice.
