@@ -99,8 +99,7 @@ app.post("/signup", async (req, res) => {
 
     const exists = await User.findOne({ email });
     if (exists && exists.isVerified) return res.status(400).json({ error: "User already exists" });
-    if (exists) await User.deleteOne({ _id: exists._id, isVerified: false });      // an account that was never verified (old sign-up): it starts again with a new code
-
+    
     const old = await PendingSignup.findOne({ email });
     if (old && Date.now() - old.createdAt.getTime() < 60 * 1000)
       return res.status(429).json({ error: "A code was just sent: wait one minute before asking for another one" });
@@ -145,7 +144,10 @@ app.post("/verify", async (req, res) => {
       return res.status(400).json({ error: "Invalid or expired verification code" });
     }
 
-    const user = await User.create({ email, passwordHash: pending.passwordHash, isVerified: true });
+    let user = await User.findOne({ email });
+    if (user && user.isVerified === true) { await PendingSignup.deleteOne({ email }); return res.status(400).json({ error: "User already exists" }); }
+    if (user) { user.passwordHash = pending.passwordHash; user.isVerified = true; await user.save(); }       // an account created before the verification existed: it is completed (not duplicated)
+    else user = await User.create({ email, passwordHash: pending.passwordHash, isVerified: true });
     await PendingSignup.deleteOne({ email });
 
     const token = jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: "7d" });
