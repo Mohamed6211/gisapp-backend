@@ -1,0 +1,16 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Payments</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{font-family:sans-serif;margin:20px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px;font-size:14px}button{margin:2px;padding:4px 10px}input{padding:4px}</style></head><body>
+<h2>Premium payments</h2>
+<div id="lg"><input id="em" placeholder="admin e-mail"> <input id="pw" type="password" placeholder="password"> <button onclick="login()">Sign in</button></div>
+<div id="app" style="display:none"><select id="st" onchange="load()"><option value="pending">Waiting</option><option value="paid">Paid</option><option value="rejected">Rejected</option><option value="failed">Failed</option></select> <button onclick="load()">Refresh</button>
+<table id="t"></table></div>
+<script>
+const API=location.origin;let tok=null;
+async function login(){const r=await fetch(API+'/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email:em.value,password:pw.value})});const j=await r.json();if(!r.ok)return alert(j.error);tok=j.token;lg.style.display='none';app.style.display='block';load()}
+async function api(p,o){o=o||{};o.headers=Object.assign({Authorization:'Bearer '+tok,'content-type':'application/json'},o.headers||{});const r=await fetch(API+p,o);return r.json()}
+async function load(){const l=await api('/admin/payments?status='+st.value);if(l.error)return alert(l.error);
+t.innerHTML='<tr><th>Date</th><th>E-mail</th><th>Method</th><th>Period</th><th>Amount</th><th>Reference</th><th></th></tr>'+l.map(p=>'<tr><td>'+new Date(p.createdAt).toLocaleString()+'</td><td>'+esc(p.email)+'</td><td>'+p.method+'</td><td>'+p.period+'</td><td>'+p.amount+' '+p.currency+'</td><td>'+esc(p.ref)+'</td><td>'+(p.status==='pending'?'<button onclick="ok(\''+esc(p.ref)+'\')">Confirm received</button><button onclick="no(\''+esc(p.ref)+'\')">Reject</button>':p.status)+'</td></tr>').join('')}
+function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+async function ok(r){if(confirm('Activate the plan for '+r+' ?')){await api('/admin/payments/'+r+'/confirm',{method:'POST',body:'{}'});load()}}
+async function no(r){await api('/admin/payments/'+r+'/reject',{method:'POST',body:'{}'});load()}
+</script></body></html>
