@@ -18,7 +18,8 @@ const Payment = require("./models/Payment");
 
 module.exports = function (app, { User, authMiddleware, sendMail, express }) {
   const CUR = process.env.CURRENCY || "USD";
-  const PRICES = { month: +process.env.PRICE_MONTH || 9.99, quarter: +process.env.PRICE_3MONTHS || 26.99, semester: +process.env.PRICE_6MONTHS || 49.99, year: +process.env.PRICE_YEAR || 89 };
+  const pr = (v, d) => (v === undefined || String(v).trim() === "" || !isFinite(+v)) ? d : +v;      // empty variable = default price; 0 = this duration is not offered
+  const PRICES = { month: pr(process.env.PRICE_MONTH, 9.99), quarter: pr(process.env.PRICE_3MONTHS, 26.99), semester: pr(process.env.PRICE_6MONTHS, 49.99), year: pr(process.env.PRICE_YEAR, 89) };
   const DAYS = { month: 31, quarter: 92, semester: 183, year: 366 };
   const LABEL = { month: "1 month", quarter: "3 months", semester: "6 months", year: "1 year" };
   const API_URL = (process.env.PUBLIC_API_URL || "").replace(/\/$/, "");
@@ -33,7 +34,7 @@ module.exports = function (app, { User, authMiddleware, sendMail, express }) {
   const isPro = u => !!u && (isAdminEmail(u.email) || (u.plan && u.plan.expiresAt && new Date(u.plan.expiresAt) > new Date()));
   const money = n => (Math.round(n * 100) / 100).toFixed(2);
   const newRef = () => "MWG-" + crypto.randomBytes(4).toString("hex").toUpperCase();
-  const okPeriod = p => Object.prototype.hasOwnProperty.call(PRICES, p) ? p : null;
+  const okPeriod = p => (Object.prototype.hasOwnProperty.call(PRICES, p) && PRICES[p] > 0) ? p : null;
 
   // ---- activation (idempotent: a payment already paid is never counted twice)
   async function activate(pay, providerId) {
