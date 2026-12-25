@@ -97,7 +97,9 @@ app.post("/signup", async (req, res) => {
     if (!EMAIL_RE.test(email) || !password) return res.status(400).json({ error: "Valid email and password required" });
     if (password.length < 8) return res.status(400).json({ error: "Password must have at least 8 characters" });
 
-    if (await User.findOne({ email })) return res.status(400).json({ error: "User already exists" });
+    const exists = await User.findOne({ email });
+    if (exists && exists.isVerified) return res.status(400).json({ error: "User already exists" });
+    if (exists) await User.deleteOne({ _id: exists._id, isVerified: false });      // an account that was never verified (old sign-up): it starts again with a new code
 
     const old = await PendingSignup.findOne({ email });
     if (old && Date.now() - old.createdAt.getTime() < 60 * 1000)
@@ -160,7 +162,7 @@ app.post("/login", async (req, res) => {
     const email = normEmail(req.body.email), password = String(req.body.password || "");
     const user = await User.findOne({ email });
     if (!user) return res.status(400).json({ error: "Invalid credentials" });
-    if (!user.isVerified) return res.status(400).json({ error: "Please verify your email first" });
+    if (!user.isVerified) return res.status(400).json({ error: "Please verify your email first: choose Sign Up with the same e-mail to receive a new code" });
 
     const valid = await bcrypt.compare(password, user.passwordHash);
     if (!valid) return res.status(400).json({ error: "Invalid credentials" });
