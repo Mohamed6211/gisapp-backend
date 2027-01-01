@@ -88,6 +88,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const normEmail = e => String(e || "").trim().toLowerCase();
 
 // ------------------ AUTH ROUTES ------------------
+require("./pointinfo")(app);                                    // /point-info : soil moisture, NDVI, emissivity (Earth Engine)
 app.get("/", (req, res) => res.json({ status: "ok" }));      // health check (also wakes the Render service)
 
 // SIGNUP: send a 6-digit code, the user is created only after /verify
